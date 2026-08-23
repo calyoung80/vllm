@@ -147,7 +147,10 @@ class ExtractHiddenStatesProposer:
             num_tokens_across_dp=num_tokens_across_dp,
             cudagraph_runtime_mode=cudagraph_runtime_mode,
             slot_mapping=self._get_slot_mapping(
-                num_input_tokens, common_attn_metadata.slot_mapping
+                num_input_tokens,
+                self._resolve_slot_mapping(
+                    num_tokens, common_attn_metadata, slot_mappings,
+                ),
             ),
         ):
             self.model(
@@ -160,6 +163,39 @@ class ExtractHiddenStatesProposer:
         # shape [batch_size, 2] (target + spec verification); slice to
         # return only the target-sampled column.
         return sampled_token_ids[:, :1]
+
+    def _resolve_slot_mapping(
+        self,
+        num_tokens: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        slot_mappings: dict[str, torch.Tensor]
+        | list[dict[str, torch.Tensor]]
+        | None = None,
+    ) -> torch.Tensor:
+        """Resolve the CacheOnly layer's own per-group slot_mapping.
+
+        PR #51328: propose() must not use common_attn_metadata.slot_mapping
+        (which belongs to the main attention group) when the CacheOnly layer's
+        KV cache group has a different block_size.
+        """
+        resolved = common_attn_metadata.slot_mapping  # default (fallback)
+        if slot_mappings is not None:
+            sm = slot_mappings[0] if isinstance(slot_mappings, list) else slot_mappings
+            for layer_name in self.attn_layer_names:
+                if layer_name in sm:
+                    resolved = sm[layer_name]
+                    break
+        elif (hasattr(self, "runner") and self.runner is not None
+              and hasattr(self, "kv_cache_gid")
+              and self.kv_cache_gid >= 0
+              and hasattr(self.runner, "input_batch")
+              and hasattr(self.runner.input_batch, "block_table")):
+            try:
+                blk_table = self.runner.input_batch.block_table[self.kv_cache_gid]
+                resolved = blk_table.slot_mapping.gpu[:num_tokens]
+            except (IndexError, AttributeError):
+                pass
+        return resolved
 
     def _get_slot_mapping(
         self,
